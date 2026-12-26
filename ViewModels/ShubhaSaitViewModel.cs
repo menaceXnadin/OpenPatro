@@ -2,11 +2,13 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.Linq;
 using System.Text.Json;
 using System.Threading.Tasks;
 using System.Windows.Input;
 using OpenPatro.Infrastructure;
+using OpenPatro.Models;
 
 namespace OpenPatro.ViewModels;
 
@@ -22,11 +24,16 @@ public sealed class ShubhaSaitViewModel : BindableBase
     // Parsed data: Year → CategoryFullKey → Month → list of day strings
     private Dictionary<string, Dictionary<string, Dictionary<string, List<string>>>>? _cachedData;
 
+    // Calendar details (weekday, AD date) for the years in _cachedData.
+    private Dictionary<(int Year, int Month, int Day), CalendarDayRecord> _calendarDays = new();
+    private CalendarDayRecord? _today;
+
     private string? _selectedYear;
     private string? _selectedCategoryKey;
     private string? _selectedMonth;
     private bool _isBusy;
     private string _errorMessage = string.Empty;
+    private string _nextDateText = string.Empty;
 
     public ShubhaSaitViewModel(AppServices services)
     {
@@ -122,14 +129,23 @@ public sealed class ShubhaSaitViewModel : BindableBase
         private set => SetProperty(ref _errorMessage, value);
     }
 
+    /// <summary>The first auspicious day from today on in the selected category, or empty.</summary>
+    public string NextDateText
+    {
+        get => _nextDateText;
+        private set => SetProperty(ref _nextDateText, value);
+    }
+
     /// <summary>
-    /// Called once on page load. Fetches, decrypts, parses, and caches the data.
+    /// Called on every page visit; only the first one goes to the network. Fetches, decrypts, parses, and caches the data.
     /// </summary>
     public async Task InitializeAsync()
     {
         if (_cachedData is not null)
         {
-            PopulateYears();
+            // Keep the user's year and category; "today" may have moved on since.
+            await LoadCalendarDetailsAsync(_cachedData.Keys);
+            PopulateMonths();
             return;
         }
 
@@ -154,7 +170,9 @@ public sealed class ShubhaSaitViewModel : BindableBase
         {
             using var cts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(20));
             var json = await _services.NepaliPatroApi.FetchShubhaSaitRawJsonAsync(cts.Token);
-            _cachedData = await Task.Run(() => ParseShubhaSaitJson(json), cts.Token);
+            var data = await Task.Run(() => ParseShubhaSaitJson(json), cts.Token);
+            await LoadCalendarDetailsAsync(data.Keys);
+            _cachedData = data;
             PopulateYears();
         }
         catch (OperationCanceledException)
@@ -169,6 +187,37 @@ public sealed class ShubhaSaitViewModel : BindableBase
         finally
         {
             IsBusy = false;
+        }
+    }
+
+    /// <summary>
+    /// Reads weekdays and AD dates from the local calendar. They are extras: on failure
+    /// the page still shows the plain day numbers.
+    /// </summary>
+    private async Task LoadCalendarDetailsAsync(IEnumerable<string> years)
+    {
+        try
+        {
+            _today = await _services.CalendarRepository.GetTodayAsync();
+            foreach (var yearText in years.ToList())
+            {
+                if (!int.TryParse(yearText, out var year) || _calendarDays.ContainsKey((year, 1, 1)))
+                {
+                    continue;
+                }
+
+                for (var month = 1; month <= 12; month++)
+                {
+                    foreach (var day in await _services.CalendarRepository.GetMonthDaysAsync(year, month))
+                    {
+                        _calendarDays[(day.BsYear, day.BsMonth, day.BsDay)] = day;
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            App.Log($"ShubhaSait: calendar details FAILED: {ex}");
         }
     }
 
@@ -240,8 +289,9 @@ public sealed class ShubhaSaitViewModel : BindableBase
         AuspiciousDays.ReplaceAll(Array.Empty<string>());
         MonthWiseAuspiciousDays.ReplaceAll(Array.Empty<SaitMonthDaysInfo>());
 
-        // Auto-select the first (latest) year
-        SelectedYear = AvailableYears.FirstOrDefault();
+        // Start on the current year; the data can already include the next one.
+        var currentYear = _today?.BsYear.ToString(CultureInfo.InvariantCulture);
+        SelectedYear = AvailableYears.FirstOrDefault(y => y == currentYear) ?? AvailableYears.FirstOrDefault();
     }
 
     private void PopulateCategories()
@@ -271,6 +321,7 @@ public sealed class ShubhaSaitViewModel : BindableBase
     private void PopulateMonths()
     {
         _selectedMonth = null;
+        NextDateText = BuildNextDateText();
 
         if (_cachedData is null || SelectedYear is null || SelectedCategoryKey is null)
         {
@@ -297,7 +348,7 @@ public sealed class ShubhaSaitViewModel : BindableBase
             months.Add(new SaitMonthInfo(monthKey, displayName));
             if (monthData.TryGetValue(monthKey, out var days))
             {
-                monthWise.Add(new SaitMonthDaysInfo(monthKey, displayName, days));
+                monthWise.Add(CreateMonthCard(monthKey, displayName, days));
             }
         }
 
@@ -308,6 +359,81 @@ public sealed class ShubhaSaitViewModel : BindableBase
         // Keep first-month behavior for API/helper compatibility.
         SelectedMonth = AvailableMonths.FirstOrDefault()?.MonthKey;
     }
+
+    private SaitMonthDaysInfo CreateMonthCard(string monthKey, string displayName, IEnumerable<string> days)
+    {
+        var year = ParseSortableInt(SelectedYear ?? string.Empty);
+        var month = ParseSortableInt(monthKey);
+        var isCurrent = _today is not null && _today.BsYear == year && _today.BsMonth == month;
+
+        return new SaitMonthDaysInfo(monthKey, displayName, isCurrent, days.Select(dayText =>
+        {
+            var day = ParseSortableInt(dayText);
+            _calendarDays.TryGetValue((year, month, day), out var record);
+            var order = _today is null ? 1 : (year, month, day).CompareTo((_today.BsYear, _today.BsMonth, _today.BsDay));
+            return new SaitDayInfo(dayText, record, isPast: order < 0, isToday: order == 0);
+        }));
+    }
+
+    private string BuildNextDateText()
+    {
+        if (_cachedData is null || SelectedCategoryKey is null || _today is null)
+        {
+            return string.Empty;
+        }
+
+        var today = (_today.BsYear, _today.BsMonth, _today.BsDay);
+        (int Year, int Month, int Day)? next = null;
+        foreach (var (yearText, categories) in _cachedData)
+        {
+            if (!categories.TryGetValue(SelectedCategoryKey, out var months))
+            {
+                continue;
+            }
+
+            foreach (var (monthText, days) in months)
+            {
+                foreach (var dayText in days)
+                {
+                    var date = (ParseSortableInt(yearText), ParseSortableInt(monthText), ParseSortableInt(dayText));
+                    if (date.CompareTo(today) >= 0 && (next is null || date.CompareTo(next.Value) < 0))
+                    {
+                        next = date;
+                    }
+                }
+            }
+        }
+
+        if (next is null || !_calendarDays.TryGetValue(next.Value, out var record))
+        {
+            return string.Empty;
+        }
+
+        return $"{record.BsFullDate}  ·  {FormatAdDate(record)}  ·  {DescribeDaysUntil(record, _today)}";
+    }
+
+    private static string DescribeDaysUntil(CalendarDayRecord date, CalendarDayRecord today)
+    {
+        if (!TryParseAdDate(date, out var target) || !TryParseAdDate(today, out var from))
+        {
+            return string.Empty;
+        }
+
+        return (target.DayNumber - from.DayNumber) switch
+        {
+            0 => "today",
+            1 => "tomorrow",
+            var count => $"in {count} days"
+        };
+    }
+
+    internal static string FormatAdDate(CalendarDayRecord record) =>
+        TryParseAdDate(record, out var date)
+            ? date.ToString("ddd, d MMM yyyy", CultureInfo.InvariantCulture)
+            : record.AdDateText;
+
+    private static bool TryParseAdDate(CalendarDayRecord record, out DateOnly date) =>
+        DateOnly.TryParseExact(record.AdDateIso, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out date);
 
     private void PopulateDays()
     {
@@ -375,16 +501,47 @@ public sealed class SaitMonthInfo
     public string DisplayName { get; }
 }
 
+/// <summary>One month card: its name and auspicious days.</summary>
 public sealed class SaitMonthDaysInfo
 {
-    public SaitMonthDaysInfo(string monthKey, string displayName, IEnumerable<string> days)
+    public SaitMonthDaysInfo(string monthKey, string displayName, bool isCurrentMonth, IEnumerable<SaitDayInfo> days)
     {
         MonthKey = monthKey;
         DisplayName = displayName;
-        Days = new ObservableCollection<string>(days);
+        IsCurrentMonth = isCurrentMonth;
+        Days = days.ToList();
     }
 
     public string MonthKey { get; }
     public string DisplayName { get; }
-    public ObservableCollection<string> Days { get; }
+    public bool IsCurrentMonth { get; }
+    public IReadOnlyList<SaitDayInfo> Days { get; }
+    public string CountText => Days.Count == 1 ? "1 day" : $"{Days.Count} days";
+}
+
+/// <summary>One auspicious day inside a month card.</summary>
+public sealed class SaitDayInfo
+{
+    private const string WeekdaySuffix = "वार";
+
+    public SaitDayInfo(string dayText, CalendarDayRecord? record, bool isPast, bool isToday)
+    {
+        DayText = record?.BsDayText ?? dayText.TrimStart('0');
+        WeekdayText = record is null ? string.Empty : ShortenWeekday(record.NepaliWeekday);
+        ToolTipText = record is null ? DayText : $"{record.BsFullDate}\n{ShubhaSaitViewModel.FormatAdDate(record)}";
+        IsPast = isPast;
+        IsToday = isToday;
+    }
+
+    public string DayText { get; }
+    public string WeekdayText { get; }
+    public string ToolTipText { get; }
+    public bool IsPast { get; }
+    public bool IsToday { get; }
+
+    /// <summary>Past days stay readable but recede, so upcoming ones stand out.</summary>
+    public double ChipOpacity => IsPast ? 0.4 : 1;
+
+    private static string ShortenWeekday(string weekday) =>
+        weekday.EndsWith(WeekdaySuffix, StringComparison.Ordinal) ? weekday[..^WeekdaySuffix.Length] : weekday;
 }

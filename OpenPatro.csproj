@@ -15,6 +15,8 @@
     <WinUISDKReferences>false</WinUISDKReferences>
     <EnableMsixTooling>true</EnableMsixTooling>
     <Nullable>enable</Nullable>
+    <!-- Idle tray app: skip the background GC thread and its extra heap budget. -->
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
     <!-- Use our own Program.cs entry point so we can enforce single-instance. -->
     <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
   </PropertyGroup>

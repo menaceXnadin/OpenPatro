@@ -11,6 +11,14 @@ namespace OpenPatro;
 /// </summary>
 public static class Program
 {
+    internal const string InstanceKey = "OpenPatro-SingleInstance";
+
+    /// <summary>Start in the tray, without a window.</summary>
+    internal const string StartupArgument = "--startup";
+
+    /// <summary>Followed by the name of an event to set once the tray icon is up.</summary>
+    internal const string TrayReadyArgumentPrefix = "--tray-ready=";
+
     [global::System.STAThread]
     static void Main(string[] args)
     {
@@ -18,10 +26,16 @@ public static class Program
 
         // Register this process under a well-known key. If a previous instance is
         // already registered, IsCurrent == false and we redirect activation to it.
-        var instance = AppInstance.FindOrRegisterForKey("OpenPatro-SingleInstance");
+        var instance = AppInstance.FindOrRegisterForKey(InstanceKey);
 
         if (!instance.IsCurrent)
         {
+            // A tray-only launch has nothing to show, so don't pop up the running window.
+            if (Array.Exists(args, static arg => string.Equals(arg, StartupArgument, StringComparison.OrdinalIgnoreCase)))
+            {
+                return;
+            }
+
             // A previous instance is running — redirect activation so it can show
             // its main window, then exit this new process immediately.
             try

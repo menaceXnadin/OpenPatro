@@ -24,6 +24,9 @@ public sealed class RashifalEntry
     [JsonPropertyName("title")]
     public string Title { get; set; } = string.Empty;
 
+    [JsonPropertyName("author")]
+    public string Author { get; set; } = string.Empty;
+
     [JsonPropertyName("todate")]
     public string ToDate { get; set; } = string.Empty;
 

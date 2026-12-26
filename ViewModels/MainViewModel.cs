@@ -5,10 +5,12 @@ namespace OpenPatro.ViewModels;
 
 public sealed class MainViewModel : BindableBase
 {
+    private readonly AppServices _services;
     private ShellSection _selectedSection = ShellSection.Calendar;
 
     public MainViewModel(AppServices services)
     {
+        _services = services;
         Calendar = new CalendarViewModel(services);
         Search = new SearchViewModel(services);
         StockMarket = new StockMarketViewModel(services);
@@ -24,19 +26,19 @@ public sealed class MainViewModel : BindableBase
 
     public SearchViewModel Search { get; }
 
-    public StockMarketViewModel StockMarket { get; }
+    public StockMarketViewModel StockMarket { get; private set; }
 
     public SettingsViewModel Settings { get; }
 
-    public RashifalViewModel Rashifal { get; }
+    public RashifalViewModel Rashifal { get; private set; }
 
-    public ShubhaSaitViewModel ShubhaSait { get; }
+    public ShubhaSaitViewModel ShubhaSait { get; private set; }
 
-    public DateConverterViewModel DateConverter { get; }
+    public DateConverterViewModel DateConverter { get; private set; }
 
-    public BullionViewModel Bullion { get; }
+    public BullionViewModel Bullion { get; private set; }
 
-    public ForexViewModel Forex { get; }
+    public ForexViewModel Forex { get; private set; }
 
     public ShellSection SelectedSection
     {
@@ -86,8 +88,30 @@ public sealed class MainViewModel : BindableBase
         SelectedSection = ShellSection.Calendar;
         await Calendar.InitializeAsync();
         await Settings.InitializeAsync();
+    }
 
-        // Fire-and-forget: pre-fetch Rashifal and Shubha Sait data in the background.
+    /// <summary>
+    /// Drops everything the online sections have loaded by replacing their view models.
+    /// Only call this when no window is bound to them (the main window was closed).
+    /// Replacing, rather than clearing, also discards requests still in flight.
+    /// </summary>
+    public void ReleaseSectionData()
+    {
+        StockMarket = new StockMarketViewModel(_services);
+        Rashifal = new RashifalViewModel(_services);
+        ShubhaSait = new ShubhaSaitViewModel(_services);
+        DateConverter = new DateConverterViewModel(_services);
+        Bullion = new BullionViewModel(_services);
+        Forex = new ForexViewModel(_services);
+    }
+
+    /// <summary>
+    /// Loads the online sections ahead of use. Only worthwhile while the main window
+    /// is open; in the tray this data would just sit in memory.
+    /// </summary>
+    public void PrefetchSections()
+    {
+        // Fire-and-forget: pre-fetch the online sections in the background.
         // These run on the UI thread (the HTTP calls are async/non-blocking),
         // so ObservableCollection mutations are safe for WinUI data bindings.
         _ = SafeInitializeAsync(Rashifal);
