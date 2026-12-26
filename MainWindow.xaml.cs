@@ -30,6 +30,7 @@ namespace OpenPatro
         private WndProcDelegate? _wndProcDelegate;
 
         // ── UI state flags ──
+        private bool _isClosed;
         private bool _showDetailPanelForNextSelectionChange;
         private bool _initialWindowSizeApplied;
         private OverlappedPresenterState _lastPresenterState = OverlappedPresenterState.Restored;
@@ -121,6 +122,31 @@ namespace OpenPatro
 
         // ── Lifecycle ──
 
+        /// <summary>
+        /// Called once, while closing: saves the position and detaches the window from the
+        /// calendar view model and native callbacks, which outlive it.
+        /// </summary>
+        public void ReleaseResources()
+        {
+            _ = PersistWindowBoundsAsync(); // the next window opens here
+
+            _isClosed = true;
+            _resizePipeline?.Dispose();
+            _resizePipeline = null;
+            AppWindow.Changed -= AppWindow_Changed;
+            ViewModel.Calendar.PropertyChanged -= Calendar_PropertyChanged;
+
+            // Native code must not call into the delegate after it is collected.
+            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+            if (hwnd != IntPtr.Zero && _previousWndProc != IntPtr.Zero)
+            {
+                SetWindowLongPtr(hwnd, GwlpWndProc, _previousWndProc);
+            }
+
+            Bindings.StopTracking();
+        }
+
+
         private async void RootGrid_Loaded(object sender, RoutedEventArgs e)
         {
             RootGrid.Loaded -= RootGrid_Loaded;
@@ -149,6 +175,11 @@ namespace OpenPatro
 
             // Attempt to restore saved window bounds; fall back to computed initial size.
             var restored = await TryRestoreWindowBoundsAsync();
+            if (_isClosed)
+            {
+                return; // closed while the saved bounds were loading
+            }
+
             if (!restored)
             {
                 ApplyInitialWindowSize();
@@ -899,8 +930,10 @@ namespace OpenPatro
                     return false;
                 }
 
-                // Validate that the saved bounds are on a visible display area.
-                var displayArea = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary);
+                // Use the monitor the window was last on, or the nearest one if it is gone.
+                var displayArea = DisplayArea.GetFromRect(
+                    new Windows.Graphics.RectInt32(saved.X, saved.Y, saved.Width, saved.Height),
+                    DisplayAreaFallback.Nearest);
                 var workArea = displayArea.WorkArea;
 
                 // Ensure the window is at least partially visible on the current monitor.
@@ -1305,20 +1338,18 @@ namespace OpenPatro
 
         // ── Rashifal picker handlers ──
 
-        private void RashifalTypePicker_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        private void RashifalTypeBar_SelectionChanged(SelectorBar sender, SelectorBarSelectionChangedEventArgs args)
         {
-            if (((ComboBox)sender).SelectedItem is ComboBoxItem item && item.Tag is string type)
+            if (sender.SelectedItem?.Tag is string type)
             {
                 ViewModel.Rashifal.SelectedType = type;
+                RashifalReadingScroller?.ChangeView(null, 0, null, disableAnimation: true);
             }
         }
 
-        private void RashifalZodiacPicker_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        private void RashifalSignList_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            if (((ComboBox)sender).SelectedItem is ComboBoxItem item && item.Tag is string key)
-            {
-                ViewModel.Rashifal.SelectedZodiacKey = key;
-            }
+            RashifalReadingScroller?.ChangeView(null, 0, null, disableAnimation: true);
         }
 
         // ── Shubha Sait picker handlers ──
@@ -1579,17 +1610,9 @@ namespace OpenPatro
             await OpenSupportLinkAsync("https://www.linkedin.com/in/nadintamang/");
         }
 
-        private async void EsewaSupportButton_Click(object sender, RoutedEventArgs e)
+        private async void MomoSupportButton_Click(object sender, RoutedEventArgs e)
         {
-            var dialog = new ContentDialog
-            {
-                Title = "eSewa",
-                Content = "Nothing to pay, but your kindness is noted and appreciated.",
-                CloseButtonText = "OK",
-                XamlRoot = RootGrid.XamlRoot
-            };
-
-            await dialog.ShowAsync();
+            await OpenSupportLinkAsync("https://buymemomo.com/nadintamang");
         }
 
         private async Task OpenSupportLinkAsync(string link)

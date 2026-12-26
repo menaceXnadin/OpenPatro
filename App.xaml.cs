@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 using H.NotifyIcon;
 using Microsoft.UI.Xaml;
@@ -19,6 +20,10 @@ namespace OpenPatro
     {
         private const string StartupConfiguredSettingKey = "StartupConfigured";
 
+        // Long enough that closing and quickly reopening the window doesn't restart anything.
+        private static readonly TimeSpan TrayRestartDelay = TimeSpan.FromSeconds(5);
+        private static readonly TimeSpan TrayHandoverTimeout = TimeSpan.FromSeconds(20);
+
         private MainWindow? _mainWindow;
         private TrayPopupWindow? _trayPopupWindow;
         private TaskbarIcon? _trayIcon;
@@ -32,6 +37,10 @@ namespace OpenPatro
         private volatile bool _trayToggleRunning;
         private DateTimeOffset _trayToggleStartedAt;
         private bool _calendarResetInProgress;
+        private bool _initialDataLoaded;
+        private int _closeSequence;
+        private bool _isBeingReplaced;
+        private bool _openWindowInReplacement;
         private Microsoft.UI.Dispatching.DispatcherQueueTimer? _trayRefreshTimer;
         private string? _trayIconKey;
 
@@ -164,6 +173,12 @@ namespace OpenPatro
                 return;
             }
 
+            if (_isBeingReplaced)
+            {
+                _openWindowInReplacement = true; // this process is about to exit
+                return;
+            }
+
             ShowMainWindowCore();
             if (resetCalendarToToday)
             {
@@ -220,6 +235,12 @@ namespace OpenPatro
                 }
 
                 _mainWindow.Closed += MainWindow_Closed;
+
+                // On first launch the prefetch waits for the calendar data instead.
+                if (_initialDataLoaded)
+                {
+                    MainViewModel.PrefetchSections();
+                }
             }
 
             // The main window may be minimized with WS_EX_TOOLWINDOW to keep the
@@ -262,6 +283,12 @@ namespace OpenPatro
                 Log($"InitializeCalendar FAILED: {ex}");
             }
 
+            _initialDataLoaded = true;
+            if (_mainWindow is not null)
+            {
+                MainViewModel.PrefetchSections();
+            }
+
             // Create a separate CalendarViewModel for the tray popup so it has
             // independent state (month navigation, day selection) from the main window.
             try
@@ -294,6 +321,8 @@ namespace OpenPatro
             {
                 Trace("Setting up tray icon...");
                 InitializeTrayInfrastructure();
+                await RefreshTrayPresentationAsync(); // today's date, before taking over
+                SignalTrayReady();
                 Trace("Tray icon OK");
             }
             catch (Exception ex)
@@ -469,7 +498,11 @@ namespace OpenPatro
             }
         }
 
-        public void ExitApplication()
+        /// <param name="trayIconHandedOver">
+        /// True when a new process owns the tray icon. Both use the same icon ID, so
+        /// disposing ours would remove theirs.
+        /// </param>
+        public void ExitApplication(bool trayIconHandedOver = false)
         {
             _allowWindowClose = true;
             _dateChangeSubscription?.Dispose();
@@ -483,7 +516,11 @@ namespace OpenPatro
                 _trayPopupWindow = null;
             }
 
-            _trayIcon?.Dispose();
+            if (!trayIconHandedOver)
+            {
+                _trayIcon?.Dispose();
+            }
+
             _keepaliveWindow?.Close();
             _mainWindow?.Close();
             Exit();
@@ -528,7 +565,7 @@ namespace OpenPatro
             // Unpackaged: the HKCU Run value passes --startup.
             foreach (var arg in Environment.GetCommandLineArgs())
             {
-                if (string.Equals(arg, "--startup", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(arg, Program.StartupArgument, StringComparison.OrdinalIgnoreCase))
                 {
                     return true;
                 }
@@ -858,19 +895,24 @@ namespace OpenPatro
                 return;
             }
 
+            // Preferred tray behavior: let the window really close, because a hidden one
+            // keeps its whole visual tree and section data in memory. The keepalive window
+            // keeps the dispatcher running until the process is replaced.
+            if (_keepaliveWindow is not null && _mainWindow is not null)
+            {
+                _mainWindow.Closed -= MainWindow_Closed;
+                _mainWindow.ReleaseResources();
+                _mainWindow = null;
+                MainViewModel.ReleaseSectionData();
+                _ = RestartInTrayAsync();
+                Trace("MainWindow: closed to tray");
+                return;
+            }
+
             args.Handled = true;
 
             if (_mainWindow is not null)
             {
-                // Preferred tray behavior: hide the window completely.
-                // Keepalive window keeps the dispatcher active in this mode.
-                if (_keepaliveWindow is not null)
-                {
-                    _mainWindow.Hide();
-                    Trace("MainWindow: hidden to tray");
-                    return;
-                }
-
                 // Fallback for very early-close race before keepalive is ready.
                 var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(_mainWindow);
                 if (hwnd != IntPtr.Zero)
@@ -880,6 +922,109 @@ namespace OpenPatro
                     SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, SwpNoSize | SwpNoMove | SwpNoActivate | SwpNoZOrder | SwpFrameChanged);
                     ShowWindow(hwnd, SwMinimize);
                     Trace("MainWindow: minimized to tray (keepalive not ready)");
+                }
+            }
+        }
+
+        /// <summary>
+        /// Replaces this process with a fresh tray-only one once the window has been closed.
+        /// WinUI never returns most of a window's native memory (about 10 MB more is lost on
+        /// every reopen), so a new process is the only way back to the small tray footprint.
+        /// </summary>
+        private async Task RestartInTrayAsync()
+        {
+            var closeSequence = ++_closeSequence;
+            await Task.Delay(TrayRestartDelay);
+
+            // Never interrupt someone using the tray calendar; try again once they are done.
+            while (_trayPopupWindow?.IsPopupVisible == true)
+            {
+                await Task.Delay(TrayRestartDelay);
+            }
+
+            if (_mainWindow is not null || closeSequence != _closeSequence)
+            {
+                return; // reopened in the meantime
+            }
+
+            _isBeingReplaced = true;
+            if (await StartReplacementAsync())
+            {
+                if (_openWindowInReplacement)
+                {
+                    // Asked for during the swap: a plain launch opens it in the new process.
+                    using var launch = Process.Start(new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false });
+                }
+
+                while (_trayPopupWindow?.IsPopupVisible == true)
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(250));
+                }
+
+                ExitApplication(trayIconHandedOver: true);
+                return;
+            }
+
+            // Keep running as we are: more memory, but the tray icon stays.
+            _isBeingReplaced = false;
+            Microsoft.Windows.AppLifecycle.AppInstance.FindOrRegisterForKey(Program.InstanceKey);
+            if (_openWindowInReplacement)
+            {
+                _openWindowInReplacement = false;
+                ShowMainWindow();
+            }
+        }
+
+        /// <summary>
+        /// Starts the tray-only process and waits until it has taken over the tray icon, so
+        /// the icon never disappears. Returns false if it did not get that far.
+        /// </summary>
+        private static async Task<bool> StartReplacementAsync()
+        {
+            Process? process = null;
+            try
+            {
+                var eventName = $"OpenPatro-TrayReady-{Environment.ProcessId}";
+                using var trayReady = new EventWaitHandle(false, EventResetMode.ManualReset, eventName);
+
+                // Release the key first, or the new process would hand over to this one.
+                Microsoft.Windows.AppLifecycle.AppInstance.GetCurrent().UnregisterKey();
+                process = Process.Start(new ProcessStartInfo(Environment.ProcessPath!)
+                {
+                    ArgumentList = { Program.StartupArgument, Program.TrayReadyArgumentPrefix + eventName },
+                    UseShellExecute = false
+                });
+
+                if (await Task.Run(() => trayReady.WaitOne(TrayHandoverTimeout)))
+                {
+                    return true;
+                }
+
+                Log("RestartInTray: the new process did not take over the tray icon in time");
+                process?.Kill();
+            }
+            catch (Exception ex)
+            {
+                Log($"RestartInTray FAILED: {ex}");
+            }
+            finally
+            {
+                process?.Dispose();
+            }
+
+            return false;
+        }
+
+        /// <summary>Tells the process we are replacing, if any, that our tray icon is up.</summary>
+        private static void SignalTrayReady()
+        {
+            foreach (var arg in Environment.GetCommandLineArgs())
+            {
+                if (arg.StartsWith(Program.TrayReadyArgumentPrefix, StringComparison.Ordinal)
+                    && EventWaitHandle.TryOpenExisting(arg[Program.TrayReadyArgumentPrefix.Length..], out var trayReady))
+                {
+                    trayReady.Set();
+                    trayReady.Dispose();
                 }
             }
         }

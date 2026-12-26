@@ -19,10 +19,13 @@
 ; - Version below must be bumped together with Package.appxmanifest.
 
 #define MyAppName "OpenPatro"
-#define MyAppVersion "1.0.2"
+#define MyAppVersion "1.0.3"
 #define MyAppPublisher "MenaceXnadin"
 #define MyAppExeName "OpenPatro.exe"
-#define PublishDir "..\\bin\\win-x64\\publish"
+; Override with ISCC /DPublishDir=<folder>, e.g. while the app runs from the default one.
+#ifndef PublishDir
+  #define PublishDir "..\\bin\\win-x64\\publish"
+#endif
 
 [Setup]
 AppId={{e38b3105-4b4f-466f-af46-cfdf079a7e30}
